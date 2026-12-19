@@ -596,6 +596,13 @@ impl UnifiedExecProcessManager {
         if let Some(publishing) = publishing.filter(|_| publication.is_some()) {
             publishing.store(true, Ordering::Relaxed);
         }
+        #[cfg(feature = "claude-code")]
+        let task_observer = crate::claude_code::session_runtime(&context.session)
+            .and_then(|runtime| runtime.tasks.observer(&context.call_id));
+        #[cfg(feature = "claude-code")]
+        if let Some(observer) = &task_observer {
+            observer.started(request.process_id);
+        }
         if let Some(completion) = completion.as_ref() {
             completion.publish_process(&process);
         }
@@ -770,9 +777,23 @@ impl UnifiedExecProcessManager {
             if let Some(publishing) = publishing {
                 publishing.store(false, Ordering::Relaxed);
             }
+        } else {
+            #[cfg(feature = "claude-code")]
+            if let Some(observer) = &task_observer {
+                observer.admitted();
+            }
         }
 
         let yield_time_ms = clamp_yield_time(prepared.yield_time_ms);
+        #[cfg(feature = "claude-code")]
+        let yield_time_ms = if task_observer
+            .as_ref()
+            .is_some_and(|observer| observer.is_background())
+        {
+            0
+        } else {
+            yield_time_ms
+        };
         // For the initial exec_command call, we both stream output to events
         // (via start_streaming_output above) and collect a snapshot here for
         // the tool response body.
@@ -1404,6 +1425,13 @@ impl UnifiedExecProcessManager {
             process.mark_managed();
             pruned_entry
         });
+        #[cfg(feature = "claude-code")]
+        if let Some(observer) = crate::claude_code::session_runtime(&context.session)
+            .and_then(|runtime| runtime.tasks.observer(&context.call_id))
+            && observer.admitted()
+        {
+            process.terminate();
+        }
         let watcher = exit_watcher(
             Arc::clone(&process),
             context,
@@ -1494,6 +1522,11 @@ impl UnifiedExecProcessManager {
         tty: bool,
         environment: &codex_exec_server::Environment,
     ) -> Result<UnifiedExecProcess, UnifiedExecError> {
+        #[cfg(feature = "claude-code")]
+        let observer = tool_ctx.and_then(|context| {
+            crate::claude_code::session_runtime(&context.session)
+                .and_then(|runtime| runtime.tasks.observer(&context.call_id))
+        });
         if environment.is_remote() || request.exec_server_shell_snapshot.is_some() {
             let backend = environment.get_exec_backend();
             let params = exec_server_params_for_request(
@@ -1526,9 +1559,11 @@ impl UnifiedExecProcessManager {
             } else {
                 OutputDrainPolicy::BoundedAfterExit
             };
-            return Ok(UnifiedExecProcess::from_exec_server_started(
+            return Ok(UnifiedExecProcess::from_exec_server_started_inner(
                 started,
                 output_drain_policy,
+                #[cfg(feature = "claude-code")]
+                observer,
             ));
         }
 
@@ -1600,7 +1635,12 @@ impl UnifiedExecProcessManager {
         .await;
         let spawned =
             spawn_result.map_err(|err| UnifiedExecError::create_process(err.to_string()))?;
-        Ok(UnifiedExecProcess::from_spawned(spawned, request.sandbox()))
+        Ok(UnifiedExecProcess::from_spawned_inner(
+            spawned,
+            request.sandbox(),
+            #[cfg(feature = "claude-code")]
+            observer,
+        ))
     }
 
     #[tracing::instrument(

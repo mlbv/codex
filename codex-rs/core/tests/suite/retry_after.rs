@@ -276,6 +276,32 @@ async fn wait_for_turn_completion(test: &TestCodex) {
     assert_eq!(completed.error, None, "turn should complete successfully");
 }
 
+fn capacity_message(code: &str) -> &'static str {
+    if code == "policy_capacity_unavailable" {
+        "Policy-restricted capacity is unavailable. Please try again later."
+    } else {
+        "Selected model is at capacity. Please try a different model."
+    }
+}
+
+/// Expected stream errors for websocket retries, given each failed attempt's details. The first
+/// quick websocket reconnect is reported only in debug builds.
+fn websocket_reconnect_notices<'a>(
+    max_retries: u64,
+    details: impl IntoIterator<Item = &'a str>,
+) -> Vec<(String, Option<String>)> {
+    (1..=max_retries)
+        .zip(details)
+        .filter(|(retry, _)| *retry > 1 || cfg!(debug_assertions))
+        .map(|(retry, details)| {
+            (
+                format!("Reconnecting... {retry}/{max_retries}"),
+                Some(details.to_string()),
+            )
+        })
+        .collect()
+}
+
 /// HTTP overloads use server advice within the request and stream retry budgets.
 #[tokio::test(flavor = "current_thread")]
 async fn responses_http_uses_retry_after() -> Result<()> {
@@ -512,7 +538,8 @@ async fn exhausted_http_retries_preserve_deadline_through_error_mapping() {
 }
 
 /// Retry advice changes delays but never extends either retry budget or its displayed count.
-#[test_case::test_case(None, 2, 3; "without_advice")]
+#[test_case::test_case(None, 0, 3; "without_advice_or_stream_retries")]
+#[test_case::test_case(None, 2, 9; "without_advice")]
 #[test_case::test_case(Some("0"), 0, 3; "advice_without_stream_retries")]
 #[test_case::test_case(Some("0"), 2, 9; "advice_with_stream_retries")]
 #[tokio::test(flavor = "current_thread")]
@@ -575,13 +602,9 @@ async fn responses_http_overload_respects_retry_limits(
     .expect("overload retries should finish the turn within 10 seconds");
 
     assert_eq!(error_events, 1);
-    let expected_messages = if retry_after.is_some() {
-        (1..=stream_max_retries)
-            .map(|retry| format!("Reconnecting... {retry}/{stream_max_retries}"))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let expected_messages = (1..=stream_max_retries)
+        .map(|retry| format!("Reconnecting... {retry}/{stream_max_retries}"))
+        .collect::<Vec<_>>();
     assert_eq!(reconnect_messages, expected_messages);
     let request_count = server
         .received_requests()
@@ -950,29 +973,22 @@ async fn compact_v2_rate_limit_uses_server_advice(
     Ok(())
 }
 
-/// Headerless remote compaction v2 overloads exhaust request retries before one terminal error.
+/// Headerless remote compaction v2 overloads exhaust request and stream retries before one
+/// terminal error.
 #[tokio::test(flavor = "current_thread")]
 async fn compact_v2_overload_without_retry_after_exhausts_request_retries() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
-    let response_mock = responses::mount_response_sequence(
-        &server,
-        vec![
-            responses::sse_response(responses::sse(vec![
-                responses::ev_response_created("seed"),
-                responses::ev_completed("seed"),
-            ])),
-            ResponseTemplate::new(503)
-                .set_body_json(json!({ "error": { "code": "server_is_overloaded" } })),
-            ResponseTemplate::new(503)
-                .set_body_json(json!({ "error": { "code": "server_is_overloaded" } })),
-            ResponseTemplate::new(503)
-                .set_body_json(json!({ "error": { "code": "server_is_overloaded" } })),
-        ],
-    )
-    .await;
+    let overload = ResponseTemplate::new(503)
+        .set_body_json(json!({ "error": { "code": "server_is_overloaded" } }));
+    let mut sequence = vec![responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("seed"),
+        responses::ev_completed("seed"),
+    ]))];
+    sequence.extend(vec![overload; 9]);
+    let response_mock = responses::mount_response_sequence(&server, sequence).await;
     let test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
@@ -984,30 +1000,35 @@ async fn compact_v2_overload_without_retry_after_exhausts_request_retries() -> R
     test.submit_turn("seed history for compaction").await?;
 
     test.codex.submit(Op::Compact).await?;
-    let first_retry = telemetry.next_retry().await;
-    assert!((FIRST_RETRY_MIN_DELAY..FIRST_RETRY_MAX_DELAY).contains(&first_retry.delay));
-    assert_eq!(
-        first_retry,
-        RetryTelemetryEvent {
-            attempt: 1,
-            delay: first_retry.delay,
-            layer: "http".into(),
-            operation: "request".into(),
-        }
-    );
-    wait_for_retry(&mut telemetry, &first_retry).await;
-    let second_retry = telemetry.next_retry().await;
-    assert!((SECOND_RETRY_MIN_DELAY..SECOND_RETRY_MAX_DELAY).contains(&second_retry.delay));
-    assert_eq!(
-        second_retry,
-        RetryTelemetryEvent {
-            attempt: 2,
-            delay: second_retry.delay,
-            layer: "http".into(),
-            operation: "request".into(),
-        }
-    );
-    wait_for_retry(&mut telemetry, &second_retry).await;
+    // Each of the three stream attempts exhausts its two HTTP retries.
+    for (layer, operation, attempt) in [
+        ("http", "request", 1),
+        ("http", "request", 2),
+        ("stream", "remote_compaction_v2", 1),
+        ("http", "request", 1),
+        ("http", "request", 2),
+        ("stream", "remote_compaction_v2", 2),
+        ("http", "request", 1),
+        ("http", "request", 2),
+    ] {
+        let retry = telemetry.next_retry().await;
+        let local_backoff = if attempt == 1 {
+            FIRST_RETRY_MIN_DELAY..FIRST_RETRY_MAX_DELAY
+        } else {
+            SECOND_RETRY_MIN_DELAY..SECOND_RETRY_MAX_DELAY
+        };
+        assert!(local_backoff.contains(&retry.delay), "{retry:?}");
+        assert_eq!(
+            retry,
+            RetryTelemetryEvent {
+                attempt,
+                delay: retry.delay,
+                layer: layer.into(),
+                operation: operation.into(),
+            }
+        );
+        wait_for_retry(&mut telemetry, &retry).await;
+    }
     let mut error_events = 0;
     let mut stream_error_events = 0;
     loop {
@@ -1037,12 +1058,12 @@ async fn compact_v2_overload_without_retry_after_exhausts_request_retries() -> R
     }
 
     assert_eq!(error_events, 1);
-    assert_eq!(stream_error_events, 0);
+    assert_eq!(stream_error_events, 2);
     let requests = response_mock.requests();
     assert_eq!(
         requests.len(),
-        4,
-        "expected a seed request and three remote compaction v2 attempts"
+        10,
+        "expected a seed request and nine remote compaction v2 attempts"
     );
     for request in &requests[1..] {
         assert_eq!(request.path(), "/v1/responses");
@@ -1282,23 +1303,27 @@ async fn sse_failure_uses_server_advice(
     Ok(())
 }
 
-/// A streamed backend overload remains terminal despite an enclosing retry header.
+/// Streamed backend overloads retry with local backoff, ignoring any enclosing retry header,
+/// until the stream retries are exhausted.
+#[test_case::test_case(Some("1"); "enclosing_retry_after")]
+#[test_case::test_case(None; "headerless")]
 #[tokio::test(flavor = "current_thread")]
-async fn sse_overload_with_retry_after_is_terminal() -> Result<()> {
+async fn sse_overload_exhausts_stream_retries_with_local_backoff(
+    retry_after: Option<&str>,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
-    let response_mock = responses::mount_response_once(
-        &server,
-        responses::sse_response(responses::sse_failed(
-            "disabled-model",
-            "server_is_overloaded",
-            "This model is disabled.",
-        ))
-        .insert_header("Retry-After", "1"),
-    )
-    .await;
+    let mut failed = responses::sse_response(responses::sse_failed(
+        "disabled-model",
+        "server_is_overloaded",
+        "This model is disabled.",
+    ));
+    if let Some(retry_after) = retry_after {
+        failed = failed.insert_header("Retry-After", retry_after);
+    }
+    let response_mock = responses::mount_response_sequence(&server, vec![failed; 3]).await;
     let test = test_codex()
         .with_config(|config| {
             config.model_provider.request_max_retries = Some(2);
@@ -1307,7 +1332,24 @@ async fn sse_overload_with_retry_after_is_terminal() -> Result<()> {
         .build_with_auto_env(&server)
         .await?;
 
-    submit_user_input(&test, "reject the streamed overload despite retry advice").await?;
+    submit_user_input(&test, "exhaust the streamed overload").await?;
+    for (attempt, local_backoff) in [
+        (1, FIRST_RETRY_MIN_DELAY..FIRST_RETRY_MAX_DELAY),
+        (2, SECOND_RETRY_MIN_DELAY..SECOND_RETRY_MAX_DELAY),
+    ] {
+        let retry = telemetry.next_retry().await;
+        assert!(local_backoff.contains(&retry.delay), "{retry:?}");
+        assert_eq!(
+            retry,
+            RetryTelemetryEvent {
+                attempt,
+                delay: retry.delay,
+                layer: "stream".into(),
+                operation: "sampling".into(),
+            }
+        );
+        wait_for_retry(&mut telemetry, &retry).await;
+    }
 
     let mut error_events = 0;
     let mut stream_error_events = 0;
@@ -1319,10 +1361,7 @@ async fn sse_overload_with_retry_after_is_terminal() -> Result<()> {
                     error.codex_error_info,
                     Some(CodexErrorInfo::ServerOverloaded)
                 );
-                assert_eq!(
-                    error.message,
-                    "Selected model is at capacity. Please try a different model."
-                );
+                assert_eq!(error.message, capacity_message("server_is_overloaded"));
             }
             EventMsg::StreamError(_) => stream_error_events += 1,
             EventMsg::TurnComplete(event) => {
@@ -1337,8 +1376,8 @@ async fn sse_overload_with_retry_after_is_terminal() -> Result<()> {
     }
 
     assert_eq!(error_events, 1);
-    assert_eq!(stream_error_events, 0);
-    assert_eq!(response_mock.requests().len(), 1);
+    assert_eq!(stream_error_events, 2);
+    assert_eq!(response_mock.requests().len(), 3);
     let request_count = server
         .received_requests()
         .await
@@ -1346,79 +1385,10 @@ async fn sse_overload_with_retry_after_is_terminal() -> Result<()> {
         .into_iter()
         .filter(|request| request.url.path() == "/v1/responses")
         .count();
-    assert_eq!(request_count, 1, "streamed overload must not retry");
     assert_eq!(
-        telemetry.events.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
+        request_count, 3,
+        "streamed overload should exhaust the stream retries"
     );
-
-    Ok(())
-}
-
-/// A streamed backend overload without retry advice must complete with one terminal error.
-#[tokio::test(flavor = "current_thread")]
-async fn sse_overload_without_retry_after_is_terminal() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let mut telemetry = RetryTelemetryCapture::install();
-    let server = responses::start_mock_server().await;
-    let response_mock = responses::mount_sse_once(
-        &server,
-        responses::sse_failed(
-            "disabled-model",
-            "server_is_overloaded",
-            "This model is disabled.",
-        ),
-    )
-    .await;
-    let test = test_codex()
-        .with_config(|config| {
-            config.model_provider.request_max_retries = Some(2);
-            config.model_provider.stream_max_retries = Some(2);
-        })
-        .build_with_auto_env(&server)
-        .await?;
-
-    submit_user_input(&test, "reject the streamed overload").await?;
-
-    let mut error_events = 0;
-    let mut stream_error_events = 0;
-    loop {
-        match wait_for_event(&test.codex, |_| true).await {
-            EventMsg::Error(error) => {
-                error_events += 1;
-                assert_eq!(
-                    error.codex_error_info,
-                    Some(CodexErrorInfo::ServerOverloaded)
-                );
-                assert_eq!(
-                    error.message,
-                    "Selected model is at capacity. Please try a different model."
-                );
-            }
-            EventMsg::StreamError(_) => stream_error_events += 1,
-            EventMsg::TurnComplete(event) => {
-                assert_eq!(
-                    event.error.and_then(|error| error.codex_error_info),
-                    Some(CodexErrorInfo::ServerOverloaded)
-                );
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    assert_eq!(error_events, 1);
-    assert_eq!(stream_error_events, 0);
-    assert_eq!(response_mock.requests().len(), 1);
-    let request_count = server
-        .received_requests()
-        .await
-        .expect("mock server should record requests")
-        .into_iter()
-        .filter(|request| request.url.path() == "/v1/responses")
-        .count();
-    assert_eq!(request_count, 1, "headerless SSE overload must not retry");
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -2132,52 +2102,62 @@ async fn websocket_reports_first_long_retry(
     Ok(())
 }
 
-/// When an overload stops giving advice, it is terminal even if the retry limit
-/// has been reached. The transport must not switch after that terminal error.
-#[test_case::test_case("policy_capacity_unavailable", "server_is_overloaded", CodexErrorInfo::ServerOverloaded; "prior_policy_failure_stays_on_its_attempt")]
-#[test_case::test_case("server_is_overloaded", "policy_capacity_unavailable", CodexErrorInfo::PolicyCapacityUnavailable; "terminal_policy_failure_is_preserved")]
+/// Overloads retry with or without server advice, while policy capacity failures retry only
+/// with it. Each attempt keeps its own classification, and a terminal failure at the retry
+/// limit must not switch the transport.
+#[test_case::test_case(
+    &[
+        ("policy_capacity_unavailable", Some("1")),
+        ("server_is_overloaded", None),
+        ("server_is_overloaded", Some("1")),
+    ],
+    None;
+    "prior_policy_failure_stays_on_its_attempt"
+)]
+#[test_case::test_case(
+    &[
+        ("server_is_overloaded", Some("1")),
+        ("server_is_overloaded", Some("1")),
+        ("server_is_overloaded", Some("1")),
+        ("policy_capacity_unavailable", None),
+    ],
+    Some(CodexErrorInfo::PolicyCapacityUnavailable);
+    "terminal_policy_failure_is_preserved"
+)]
 #[tokio::test(flavor = "current_thread")]
-async fn websocket_overload_retries_only_while_it_has_retry_after(
-    first_code: &str,
-    last_code: &str,
-    expected_error: CodexErrorInfo,
+async fn websocket_only_policy_capacity_requires_retry_after(
+    failures: &[(&str, Option<&str>)],
+    expected_error: Option<CodexErrorInfo>,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
-    let server = responses::start_websocket_server(vec![
+    let mut connections = failures
+        .iter()
+        .map(|(code, retry_after)| {
+            let mut error = json!({"code": code, "message": "This model is disabled."});
+            if let Some(retry_after) = retry_after {
+                error["headers"] = json!({ "Retry-After": retry_after });
+            }
+            vec![vec![
+                json!({"type": "error", "status": 503, "error": error}),
+            ]]
+        })
+        .collect::<Vec<_>>();
+    connections[0].insert(
+        0,
         vec![
-            vec![
-                responses::ev_response_created("prewarm"),
-                responses::ev_completed("prewarm"),
-            ],
-            vec![json!({
-                "type": "error",
-                "status": 503,
-                "error": {
-                    "code": first_code,
-                    "message": "This model is disabled.",
-                    "headers": { "Retry-After": "1" }
-                }
-            })],
+            responses::ev_response_created("prewarm"),
+            responses::ev_completed("prewarm"),
         ],
-        vec![vec![json!({
-            "type": "error",
-            "status": 503,
-            "error": {"code": "server_is_overloaded", "headers": {"Retry-After": "1"}}
-        })]],
-        vec![vec![json!({
-            "type": "error",
-            "status": 503,
-            "error": {"code": "server_is_overloaded", "headers": {"Retry-After": "1"}}
-        })]],
-        vec![vec![json!({
-            "type": "error",
-            "status": 503,
-            "error": {"code": last_code, "message": "This model is disabled."}
-        })]],
-    ])
-    .await;
+    );
+    if expected_error.is_none() {
+        connections.push(vec![vec![
+            responses::ev_response_created("recovered"),
+            responses::ev_completed("recovered"),
+        ]]);
+    }
+    let server = responses::start_websocket_server(connections).await;
     let test = test_codex()
         .with_config(|config| {
             // Capture inference retries without unrelated startup model-discovery retries.
@@ -2193,32 +2173,39 @@ async fn websocket_overload_retries_only_while_it_has_retry_after(
         .wait_for_request(/*connection_index*/ 0, /*request_index*/ 0)
         .await;
     assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
-    submit_user_input(&test, "retry the websocket overload only when advised").await?;
-    for attempt in 1..=3 {
+    submit_user_input(&test, "retry each capacity failure by its own policy").await?;
+    let retries = failures.len() - usize::from(expected_error.is_some());
+    for (attempt, (_, retry_after)) in (1..).zip(&failures[..retries]) {
         let retry = telemetry.next_retry().await;
         assert_eq!(retry.attempt, attempt);
-        assert!(retry.delay <= Duration::from_secs(1));
-        assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
+        let waited = wait_for_retry(&mut telemetry, &retry).await;
+        match retry_after {
+            Some(_) => {
+                assert!(retry.delay <= Duration::from_secs(1));
+                assert!(waited >= Duration::from_secs(1));
+            }
+            // The headerless overload is the second attempt. Its local backoff must not reuse
+            // the first attempt's advice.
+            None => assert!(
+                (SECOND_RETRY_MIN_DELAY..SECOND_RETRY_MAX_DELAY).contains(&retry.delay),
+                "{retry:?}"
+            ),
+        }
     }
 
     let mut error_events = 0;
-    let mut stream_error_events = 0;
+    let mut stream_errors = Vec::new();
     let mut fallback_warning_events = 0;
     loop {
         match wait_for_event(&test.codex, |_| true).await {
             EventMsg::Error(error) => {
                 error_events += 1;
-                assert_eq!(error.codex_error_info, Some(expected_error.clone()));
-                assert_eq!(
-                    error.message,
-                    if last_code == "policy_capacity_unavailable" {
-                        "Policy-restricted capacity is unavailable. Please try again later."
-                    } else {
-                        "Selected model is at capacity. Please try a different model."
-                    }
-                );
+                assert_eq!(error.codex_error_info, expected_error);
+                assert_eq!(error.message, capacity_message(failures[retries].0));
             }
-            EventMsg::StreamError(_) => stream_error_events += 1,
+            EventMsg::StreamError(error) => {
+                stream_errors.push((error.message, error.additional_details));
+            }
             EventMsg::Warning(warning)
                 if warning.message.contains("Falling back from WebSockets") =>
             {
@@ -2227,7 +2214,7 @@ async fn websocket_overload_retries_only_while_it_has_retry_after(
             EventMsg::TurnComplete(event) => {
                 assert_eq!(
                     event.error.and_then(|error| error.codex_error_info),
-                    Some(expected_error.clone())
+                    expected_error
                 );
                 break;
             }
@@ -2235,8 +2222,16 @@ async fn websocket_overload_retries_only_while_it_has_retry_after(
         }
     }
 
-    assert_eq!(error_events, 1);
-    assert_eq!(stream_error_events, 2 + usize::from(cfg!(debug_assertions)));
+    assert_eq!(error_events, usize::from(expected_error.is_some()));
+    assert_eq!(
+        stream_errors,
+        websocket_reconnect_notices(
+            /*max_retries*/ 3,
+            failures[..retries]
+                .iter()
+                .map(|(code, _)| capacity_message(code)),
+        )
+    );
     assert_eq!(
         fallback_warning_events, 0,
         "websocket must not fall back to HTTP"
@@ -2244,7 +2239,7 @@ async fn websocket_overload_retries_only_while_it_has_retry_after(
     let request_count: usize = server.connections().iter().map(Vec::len).sum();
     assert_eq!(
         request_count, 5,
-        "expected prewarm, three advised errors, and a terminal error"
+        "expected prewarm and four sampling attempts"
     );
     assert_eq!(
         telemetry.events.try_recv(),
@@ -2255,26 +2250,34 @@ async fn websocket_overload_retries_only_while_it_has_retry_after(
     Ok(())
 }
 
-/// Headerless websocket overloads must neither reconnect nor fall back to HTTP.
+/// Headerless websocket overloads reconnect with local backoff instead of falling back to HTTP.
 #[tokio::test(flavor = "current_thread")]
-async fn websocket_overload_without_retry_after_is_terminal() -> Result<()> {
+async fn websocket_overload_without_retry_after_backs_off_locally() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
-    let server = responses::start_websocket_server(vec![vec![
+    let overload = json!({
+        "type": "error",
+        "status": 503,
+        "error": {
+            "code": "server_is_overloaded",
+            "message": "This model is disabled."
+        }
+    });
+    let server = responses::start_websocket_server(vec![
         vec![
-            responses::ev_response_created("prewarm"),
-            responses::ev_completed("prewarm"),
+            vec![
+                responses::ev_response_created("prewarm"),
+                responses::ev_completed("prewarm"),
+            ],
+            vec![overload.clone()],
         ],
-        vec![json!({
-            "type": "error",
-            "status": 503,
-            "error": {
-                "code": "server_is_overloaded",
-                "message": "This model is disabled."
-            }
-        })],
-    ]])
+        vec![vec![overload]],
+        vec![vec![
+            responses::ev_response_created("recovered"),
+            responses::ev_completed("recovered"),
+        ]],
+    ])
     .await;
     let test = test_codex()
         .with_config(|config| {
@@ -2291,49 +2294,62 @@ async fn websocket_overload_without_retry_after_is_terminal() -> Result<()> {
         .wait_for_request(/*connection_index*/ 0, /*request_index*/ 0)
         .await;
     assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
-    submit_user_input(&test, "reject the websocket overload").await?;
+    submit_user_input(&test, "retry the headerless websocket overload").await?;
+    for (attempt, local_backoff) in [
+        (1, FIRST_RETRY_MIN_DELAY..FIRST_RETRY_MAX_DELAY),
+        (2, SECOND_RETRY_MIN_DELAY..SECOND_RETRY_MAX_DELAY),
+    ] {
+        let retry = telemetry.next_retry().await;
+        assert!(local_backoff.contains(&retry.delay), "{retry:?}");
+        assert_eq!(
+            retry,
+            RetryTelemetryEvent {
+                attempt,
+                delay: retry.delay,
+                layer: "stream".into(),
+                operation: "sampling".into(),
+            }
+        );
+        wait_for_retry(&mut telemetry, &retry).await;
+    }
 
-    let mut error_events = 0;
-    let mut stream_error_events = 0;
+    let mut stream_errors = Vec::new();
     let mut fallback_warning_events = 0;
     loop {
         match wait_for_event(&test.codex, |_| true).await {
-            EventMsg::Error(error) => {
-                error_events += 1;
-                assert_eq!(
-                    error.codex_error_info,
-                    Some(CodexErrorInfo::ServerOverloaded)
-                );
-                assert_eq!(
-                    error.message,
-                    "Selected model is at capacity. Please try a different model."
-                );
+            EventMsg::Error(error) => panic!("unexpected terminal error: {error:?}"),
+            EventMsg::StreamError(error) => {
+                stream_errors.push((error.message, error.additional_details));
             }
-            EventMsg::StreamError(_) => stream_error_events += 1,
             EventMsg::Warning(warning)
                 if warning.message.contains("Falling back from WebSockets") =>
             {
                 fallback_warning_events += 1;
             }
             EventMsg::TurnComplete(event) => {
-                assert_eq!(
-                    event.error.and_then(|error| error.codex_error_info),
-                    Some(CodexErrorInfo::ServerOverloaded)
-                );
+                assert_eq!(event.error, None);
                 break;
             }
             _ => {}
         }
     }
 
-    assert_eq!(error_events, 1);
-    assert_eq!(stream_error_events, 0);
+    assert_eq!(
+        stream_errors,
+        websocket_reconnect_notices(
+            /*max_retries*/ 2,
+            [capacity_message("server_is_overloaded"); 2],
+        )
+    );
     assert_eq!(
         fallback_warning_events, 0,
         "websocket must not fall back to HTTP"
     );
     let request_count: usize = server.connections().iter().map(Vec::len).sum();
-    assert_eq!(request_count, 2, "expected only prewarm and terminal error");
+    assert_eq!(
+        request_count, 4,
+        "expected prewarm, two overloads, and a recovered attempt"
+    );
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

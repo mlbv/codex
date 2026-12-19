@@ -61,10 +61,7 @@ impl<C> ToolContributor for ImageGenerationExtension<C> {
         };
         let settings = &config.settings;
         let provider = &settings.provider;
-        if !provider.is_openai()
-            && !provider.requires_openai_auth
-            && !provider.uses_openai_actor_authorization()
-        {
+        if !images_available(settings) {
             return Vec::new();
         }
         let auth = thread_store
@@ -96,6 +93,14 @@ impl<C> ToolContributor for ImageGenerationExtension<C> {
             settings.per_environment_context,
         ))]
     }
+}
+
+/// Whether the settings' provider serves the Images API.
+pub(crate) fn images_available(settings: &ImageGenerationSettings) -> bool {
+    let provider = &settings.provider;
+    provider.is_openai()
+        || provider.requires_openai_auth
+        || provider.uses_openai_actor_authorization()
 }
 
 /// Installs image generation using the host's settings and artifact storage policy.

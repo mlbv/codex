@@ -26,6 +26,7 @@ use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::RawFileSystemSandboxPolicy;
 use codex_protocol::protocol::SandboxPolicy;
+use codex_protocol::protocol::TokenUsageAccounting;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -88,6 +89,9 @@ pub(super) enum RolloutItemWire<'a> {
     EventMsg {
         #[schemars(with = "EventMsg")]
         payload: RolloutEventPayload<'a>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        accounting: Option<Cow<'a, TokenUsageAccounting>>,
     },
     RealtimeItem {
         payload: Cow<'a, RealtimeItem>,
@@ -396,6 +400,10 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
                             .map_or(&[], |metadata| metadata.rejected_audio_file_ids.as_slice()),
                     ),
                 },
+                accounting: match event {
+                    EventMsg::TokenCount(event) => event.accounting.as_ref().map(Cow::Borrowed),
+                    _ => None,
+                },
             },
             RolloutItem::RealtimeItem(payload) => Self::RealtimeItem {
                 payload: Cow::Borrowed(payload),
@@ -484,14 +492,28 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
             RolloutItemWire::SecurityRiskScore { payload } => {
                 Self::SecurityRiskScore(payload.into_owned())
             }
-            RolloutItemWire::EventMsg { payload } => Self::EventMsg {
-                event: payload.event.into_owned(),
-                metadata: (!payload.rejected_audio_file_ids.is_empty()).then(|| {
-                    RolloutEventMetadata {
-                        rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
-                    }
-                }),
-            },
+            RolloutItemWire::EventMsg {
+                payload,
+                accounting,
+            } => {
+                let mut event = payload.event.into_owned();
+                if let EventMsg::TokenCount(token_count) = &mut event {
+                    token_count.accounting = accounting.map(Cow::into_owned);
+                } else {
+                    assert!(
+                        accounting.is_none(),
+                        "accounting belongs to token-count records"
+                    );
+                }
+                Self::EventMsg {
+                    event,
+                    metadata: (!payload.rejected_audio_file_ids.is_empty()).then(|| {
+                        RolloutEventMetadata {
+                            rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
+                        }
+                    }),
+                }
+            }
             RolloutItemWire::RealtimeItem { payload } => Self::RealtimeItem(payload.into_owned()),
         }
     }

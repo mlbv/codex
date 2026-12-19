@@ -2888,9 +2888,13 @@ async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake(
     assert_eq!(
         (
             error.to_codex_protocol_error(),
-            error.retry_delay(/*retry_count*/ 1),
+            // Overload backs off without advice; the other failures stay terminal.
+            error.retry_delay(/*retry_count*/ 1).is_some(),
         ),
-        (expected_error, None),
+        (
+            expected_error.clone(),
+            expected_error == CodexErrorInfo::ServerOverloaded,
+        ),
     );
 
     server.shutdown().await;

@@ -17,6 +17,7 @@ use codex_api::ResponseEvent;
 use codex_api::ResponsesWebsocketClient;
 use codex_api::ResponsesWsRequest;
 use codex_api::RetryConfig;
+use codex_api::ToolChoice;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_protocol::models::ExecutedToolCall;
@@ -141,9 +142,10 @@ async fn connector_results_reach_websocket_without_payload_logs() -> Result<()> 
         input: &input,
         tool_results: vec![(0, 0, Arc::new(body))],
         tools: None,
-        tool_choice: "auto",
+        tool_choice: &ToolChoice::Auto,
         parallel_tool_calls: false,
         reasoning: None,
+        max_output_tokens: None,
         store: false,
         stream_options: None,
         include: &[],

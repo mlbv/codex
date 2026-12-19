@@ -403,7 +403,8 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
             .output_buffer
             .lock()
             .await
-            .push_chunk(ExecOutputStream::Stdout, chunk);
+            .push_chunk(ExecOutputStream::Stdout, chunk)
+            .await;
         output.output_notify.notify_waiters();
         assert!(futures::poll!(collect.as_mut()).is_pending());
         assert_eq!(output.output_buffer.lock().await.pending.total_bytes(), 0);
@@ -416,7 +417,8 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
         .output_buffer
         .lock()
         .await
-        .push_chunk(ExecOutputStream::Stdout, b"rs");
+        .push_chunk(ExecOutputStream::Stdout, b"rs")
+        .await;
     output.output_closed.cancel();
 
     let mut expected = HeadTailBuffer::<10>::default();
@@ -428,8 +430,12 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
 #[tokio::test]
 async fn output_collection_preserves_omissions_from_drained_buffer() {
     let mut buffered_output = OutputBuffers::<10>::default();
-    buffered_output.push_chunk(ExecOutputStream::Stdout, &[b'a'; 10]);
-    buffered_output.push_chunk(ExecOutputStream::Stdout, b"overflow");
+    buffered_output
+        .push_chunk(ExecOutputStream::Stdout, &[b'a'; 10])
+        .await;
+    buffered_output
+        .push_chunk(ExecOutputStream::Stdout, b"overflow")
+        .await;
     let mut expected = HeadTailBuffer::<10>::default();
     expected.push_chunk(&[b'a'; 10]);
     expected.push_chunk(b"overflow");
@@ -674,7 +680,8 @@ async fn accepted_terminal_input_starts_the_output_window_immediately() {
         .output_buffer
         .lock()
         .await
-        .push_chunk(ExecOutputStream::Stdout, b"reply");
+        .push_chunk(ExecOutputStream::Stdout, b"reply")
+        .await;
     output.output_notify.notify_waiters();
     assert!(futures::poll!(&mut write).is_pending());
     let response = write.await.unwrap();
@@ -705,7 +712,8 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
         .output_buffer
         .lock()
         .await
-        .push_chunk(ExecOutputStream::Stdout, b"final output");
+        .push_chunk(ExecOutputStream::Stdout, b"final output")
+        .await;
 
     // A surviving Code Mode call still has a live call token after its turn is cancelled.
     let request = |input| WriteStdinRequest {
@@ -768,7 +776,8 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     output_buffer
         .lock()
         .await
-        .push_chunk(ExecOutputStream::Stdout, b"PARTIAL_TRANSCRIPT");
+        .push_chunk(ExecOutputStream::Stdout, b"PARTIAL_TRANSCRIPT")
+        .await;
 
     let mut process = crate::unified_exec::process_tests::remote_process(
         codex_exec_server::WriteStatus::Accepted,

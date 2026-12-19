@@ -400,6 +400,7 @@ fn truncate_measured_output_iter<'a, T, M: Default>(
     };
     let mut omitted_text_items = 0usize;
     let mut omitted_audio_items = 0usize;
+    let mut omitted_file_items = 0usize;
     let mut next_boundary = 0;
 
     for (index, (item, audio_tokens, data)) in items.enumerate() {
@@ -455,6 +456,21 @@ fn truncate_measured_output_iter<'a, T, M: Default>(
                     false
                 }
             }
+            FunctionCallOutputContentItem::InputFile { file } => {
+                let cost = match policy {
+                    TruncationPolicy::Bytes(_) => file.payload_len(),
+                    TruncationPolicy::Tokens(_) => {
+                        approx_tokens_from_byte_count(file.payload_len()) as usize
+                    }
+                };
+                if cost <= remaining_budget {
+                    remaining_budget = remaining_budget.saturating_sub(cost);
+                    true
+                } else {
+                    omitted_file_items += 1;
+                    false
+                }
+            }
         };
         while let Some(boundary) = boundaries.get_mut(next_boundary)
             && boundary.item_index == index
@@ -492,6 +508,15 @@ fn truncate_measured_output_iter<'a, T, M: Default>(
         out.push(emit(
             FunctionCallOutputContentItem::InputText {
                 text: format!("[omitted {omitted_audio_items} audio items ...]"),
+            },
+            0,
+            M::default(),
+        ));
+    }
+    if omitted_file_items > 0 {
+        out.push(emit(
+            FunctionCallOutputContentItem::InputText {
+                text: format!("[omitted {omitted_file_items} file items ...]"),
             },
             0,
             M::default(),

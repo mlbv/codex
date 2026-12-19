@@ -1898,7 +1898,9 @@ impl Config {
         &self,
         selected: Option<MultiAgentVersion>,
     ) -> Option<MultiAgentVersion> {
-        if self.features.enabled(Feature::MultiAgentV2) {
+        if self.features.enabled(Feature::MultiAgentV2)
+            || (cfg!(feature = "claude-code") && self.features.enabled(Feature::ClaudeDelegation))
+        {
             // This feature enables the shared runtime. Honor a more specific tool version.
             Some(
                 selected

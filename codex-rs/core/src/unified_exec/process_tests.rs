@@ -389,7 +389,8 @@ async fn closed_output_is_classified_without_waiting_for_more_output() {
             .output_buffer
             .lock()
             .await
-            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied")
+            .await;
         process.terminate_confirmed().await.expect("terminate");
         output.output_closed.cancelled().await;
 
@@ -422,7 +423,8 @@ async fn output_closing_during_denial_check_wakes_without_timeout() {
             .output_buffer
             .lock()
             .await
-            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied")
+            .await;
 
         let check = process.check_for_sandbox_denial();
         tokio::pin!(check);
