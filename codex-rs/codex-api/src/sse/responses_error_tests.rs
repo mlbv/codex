@@ -127,15 +127,19 @@ async fn policy_capacity_classification_preserves_overload_retry_behavior() {
             }))
             .unwrap();
             let error = map_api_error(process_responses_event(event).unwrap_err().into_api_error());
-            assert_eq!(
-                (
-                    error.to_codex_protocol_error(),
-                    error.retry_delay(/*retry_count*/ 1),
-                    error.to_string()
+            let delay = error.retry_delay(/*retry_count*/ 1);
+            match retry_after {
+                Some(_) => assert_eq!(delay, Some(Duration::from_secs(3))),
+                // Overload backs off without advice; policy capacity stays terminal.
+                None => assert_eq!(
+                    delay.is_some(),
+                    expected == CodexErrorInfo::ServerOverloaded
                 ),
+            }
+            assert_eq!(
+                (error.to_codex_protocol_error(), error.to_string()),
                 (
                     expected.clone(),
-                    retry_after.map(|_| Duration::from_secs(3)),
                     if expected == CodexErrorInfo::PolicyCapacityUnavailable {
                         "Policy-restricted capacity is unavailable. Please try again later."
                     } else {
@@ -485,7 +489,16 @@ async fn overload_advice_survives_keep_open_sse_in_both_event_forms() {
             for event in error_forms(detail) {
                 let error = map_api_error(keep_open_error(event).await);
                 assert_eq!(error.to_codex_protocol_error(), expected);
-                assert_eq!(error.retry_delay(/*retry_count*/ 1), delay, "{code}");
+                let retry_delay = error.retry_delay(/*retry_count*/ 1);
+                match delay {
+                    Some(_) => assert_eq!(retry_delay, delay, "{code}"),
+                    // Overload backs off without advice; policy capacity stays terminal.
+                    None => assert_eq!(
+                        retry_delay.is_some(),
+                        expected == CodexErrorInfo::ServerOverloaded,
+                        "{code}"
+                    ),
+                }
             }
         }
         let event = json!({"type": "error", "headers": {"Retry-After": "9"}, "error": {"code": code, "headers": {"Retry-After": "3"}}});

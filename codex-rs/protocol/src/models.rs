@@ -977,6 +977,14 @@ pub enum ContentItem {
         #[serde(flatten)]
         audio: AudioReference,
     },
+    // Only Messages API clients supply documents; the published app-server schema omits them.
+    #[cfg_attr(not(feature = "messages-api"), serde(skip))]
+    #[schemars(skip)]
+    #[ts(skip)]
+    InputFile {
+        #[serde(flatten)]
+        file: FileReference,
+    },
     OutputText {
         text: String,
         // Preserve provider metadata, including empty arrays, for sampled-output replay.
@@ -1004,6 +1012,7 @@ impl ContentItem {
         match self {
             Self::InputText { text } | Self::OutputText { text, .. } => Some(text),
             Self::InputImage { .. } | Self::InputAudio { .. } => None,
+            Self::InputFile { .. } => None,
         }
     }
 }
@@ -1023,6 +1032,35 @@ pub enum ImageReference {
 pub enum AudioReference {
     Inline { audio_url: String },
     File { file_id: String },
+}
+
+/// An `input_file` document. Inline data must carry a filename.
+#[cfg(feature = "messages-api")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(untagged)]
+pub enum FileReference {
+    Inline { filename: String, file_data: String },
+    Url { file_url: String },
+}
+
+// Shared consumers match the same content variants in both products. Without the document
+// codec, the skipped variant has no constructible payload.
+#[cfg(not(feature = "messages-api"))]
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileReference {}
+
+impl FileReference {
+    /// Bytes the reference carries: the data URL, or the URL.
+    pub fn payload_len(&self) -> usize {
+        #[cfg(feature = "messages-api")]
+        match self {
+            Self::Inline { file_data, .. } => file_data.len(),
+            Self::Url { file_url } => file_url.len(),
+        }
+        #[cfg(not(feature = "messages-api"))]
+        match *self {}
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
@@ -2037,6 +2075,7 @@ pub fn is_opening_media_label(text: &str, media: &ContentItem) -> bool {
             is_local_audio_open_tag_text(text) || is_audio_open_tag_text(text)
         }
         ContentItem::InputText { .. } | ContentItem::OutputText { .. } => false,
+        ContentItem::InputFile { .. } => false,
     }
 }
 
@@ -2046,6 +2085,7 @@ pub fn is_closing_media_label(text: &str, media: &ContentItem) -> bool {
         ContentItem::InputImage { .. } => is_image_close_tag_text(text),
         ContentItem::InputAudio { .. } => is_audio_close_tag_text(text),
         ContentItem::InputText { .. } | ContentItem::OutputText { .. } => false,
+        ContentItem::InputFile { .. } => false,
     }
 }
 
@@ -2291,6 +2331,15 @@ pub enum FunctionCallOutputContentItem {
         #[serde(flatten)]
         audio: AudioReference,
     },
+    // Do not rename, these are serialized and used directly in the responses API.
+    // Only Messages API clients supply documents; the published app-server schema omits them.
+    #[cfg_attr(not(feature = "messages-api"), serde(skip))]
+    #[schemars(skip)]
+    #[ts(skip)]
+    InputFile {
+        #[serde(flatten)]
+        file: FileReference,
+    },
     EncryptedContent {
         encrypted_content: String,
     },
@@ -2315,6 +2364,7 @@ impl From<ContentItem> for FunctionCallOutputContentItem {
             }
             ContentItem::InputImage { image, detail } => Self::InputImage { image, detail },
             ContentItem::InputAudio { audio } => Self::InputAudio { audio },
+            ContentItem::InputFile { file } => Self::InputFile { file },
         }
     }
 }
@@ -2324,7 +2374,7 @@ impl From<ContentItem> for FunctionCallOutputContentItem {
 ///
 /// This conversion is intentionally lossy:
 /// - only `input_text` items are included
-/// - image and audio items are ignored
+/// - image, audio and file items are ignored
 ///
 /// We use this helper where callers still need a string representation (for
 /// example telemetry previews or legacy string-only output paths) while keeping
@@ -2343,6 +2393,7 @@ pub fn function_call_output_content_items_to_text(
             | FunctionCallOutputContentItem::InputImage { .. }
             | FunctionCallOutputContentItem::InputAudio { .. }
             | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
+            FunctionCallOutputContentItem::InputFile { .. } => None,
         })
         .collect::<Vec<_>>();
 
@@ -2626,6 +2677,17 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    #[cfg(not(feature = "messages-api"))]
+    #[test]
+    fn native_content_rejects_messages_api_documents() {
+        let document = serde_json::json!({
+            "type": "input_file",
+            "file_url": "https://example.com/document.pdf",
+        });
+        assert!(serde_json::from_value::<ContentItem>(document.clone()).is_err());
+        assert!(serde_json::from_value::<FunctionCallOutputContentItem>(document).is_err());
+    }
+
     #[test]
     fn base_instructions_preserve_provenance_and_accept_legacy_rollouts() -> Result<()> {
         let legacy: BaseInstructions =
@@ -2822,6 +2884,28 @@ mod tests {
             turn_id: Some(turn_id.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn documents_roundtrip_in_messages_and_tool_outputs() -> Result<()> {
+        for document in [
+            serde_json::json!({
+                "type": "input_file",
+                "file_url": "https://example.com/document.pdf",
+            }),
+            serde_json::json!({
+                "type": "input_file",
+                "filename": "document.pdf",
+                "file_data": "data:application/pdf;base64,JVBERi0=",
+            }),
+        ] {
+            let content: ContentItem = serde_json::from_value(document.clone())?;
+            assert_eq!(serde_json::to_value(&content)?, document);
+            let output: FunctionCallOutputContentItem = serde_json::from_value(document.clone())?;
+            assert_eq!(serde_json::to_value(&output)?, document);
+            assert_eq!(FunctionCallOutputContentItem::from(content), output);
+        }
+        Ok(())
     }
 
     #[test]

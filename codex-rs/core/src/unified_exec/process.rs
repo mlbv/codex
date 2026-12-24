@@ -45,10 +45,16 @@ const REMOTE_OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub(crate) struct OutputBuffers<const MAX_BYTES: usize = UNIFIED_EXEC_OUTPUT_MAX_BYTES> {
     pub(super) pending: HeadTailBuffer<MAX_BYTES>,
     pub(super) transcript: HeadTailBuffer<MAX_BYTES>,
+    #[cfg(feature = "claude-code")]
+    observer: Option<crate::claude_code::tasks::TaskObserver>,
 }
 
 impl<const MAX_BYTES: usize> OutputBuffers<MAX_BYTES> {
-    pub(super) fn push_chunk(&mut self, _stream: ExecOutputStream, chunk: &[u8]) {
+    pub(super) async fn push_chunk(&mut self, _stream: ExecOutputStream, chunk: &[u8]) {
+        #[cfg(feature = "claude-code")]
+        if let Some(observer) = &self.observer {
+            observer.output(_stream, chunk).await;
+        }
         self.pending.push_chunk(chunk);
         self.transcript.push_chunk(chunk);
     }
@@ -65,6 +71,24 @@ pub(crate) struct OutputHandles<const MAX_BYTES: usize = UNIFIED_EXEC_OUTPUT_MAX
     pub(super) drain_policy: OutputDrainPolicy,
     /// The initial exec call returned or was cancelled, so background draining may begin.
     pub(crate) collection_finished: CancellationToken,
+}
+
+#[cfg(feature = "claude-code")]
+struct ObservedOutputGuard(crate::claude_code::tasks::TaskObserver);
+
+#[cfg(feature = "claude-code")]
+impl ObservedOutputGuard {
+    fn new(observer: crate::claude_code::tasks::TaskObserver) -> Self {
+        observer.output_started();
+        Self(observer)
+    }
+}
+
+#[cfg(feature = "claude-code")]
+impl Drop for ObservedOutputGuard {
+    fn drop(&mut self) {
+        self.0.output_closed();
+    }
 }
 
 /// Controls whether process exit can start the collectors' bounded output drain.
@@ -125,9 +149,14 @@ impl UnifiedExecProcess {
         process_handle: ProcessHandle,
         sandbox_type: Option<SandboxType>,
         drain_policy: OutputDrainPolicy,
+        #[cfg(feature = "claude-code")] observer: Option<crate::claude_code::tasks::TaskObserver>,
     ) -> Self {
         let output = OutputHandles {
-            output_buffer: Arc::new(Mutex::new(OutputBuffers::default())),
+            output_buffer: Arc::new(Mutex::new(OutputBuffers {
+                #[cfg(feature = "claude-code")]
+                observer,
+                ..Default::default()
+            })),
             output_notify: Arc::new(Notify::new()),
             output_closed: CancellationToken::new(),
             cancellation_token: CancellationToken::new(),
@@ -432,7 +461,21 @@ impl UnifiedExecProcess {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn from_spawned(spawned: SpawnedPty, sandbox_type: SandboxType) -> Self {
+        Self::from_spawned_inner(
+            spawned,
+            sandbox_type,
+            #[cfg(feature = "claude-code")]
+            None,
+        )
+    }
+
+    pub(super) fn from_spawned_inner(
+        spawned: SpawnedPty,
+        sandbox_type: SandboxType,
+        #[cfg(feature = "claude-code")] observer: Option<crate::claude_code::tasks::TaskObserver>,
+    ) -> Self {
         let SpawnedPty {
             session: process_handle,
             stdout_rx,
@@ -443,12 +486,16 @@ impl UnifiedExecProcess {
             ProcessHandle::Local(Box::new(process_handle)),
             Some(sandbox_type),
             OutputDrainPolicy::BoundedAfterExit,
+            #[cfg(feature = "claude-code")]
+            observer.clone(),
         );
         managed.output_task = Some(Self::spawn_local_output_task(
             stdout_rx,
             stderr_rx,
             managed.output_handles().clone(),
             managed.output_tx.clone(),
+            #[cfg(feature = "claude-code")]
+            observer,
         ));
 
         tokio::spawn({
@@ -464,15 +511,35 @@ impl UnifiedExecProcess {
         managed
     }
 
+    #[cfg(test)]
     pub(super) fn from_exec_server_started(
         started: StartedExecProcess,
         output_drain_policy: OutputDrainPolicy,
+    ) -> Self {
+        Self::from_exec_server_started_inner(
+            started,
+            output_drain_policy,
+            #[cfg(feature = "claude-code")]
+            None,
+        )
+    }
+
+    pub(super) fn from_exec_server_started_inner(
+        started: StartedExecProcess,
+        output_drain_policy: OutputDrainPolicy,
+        #[cfg(feature = "claude-code")] observer: Option<crate::claude_code::tasks::TaskObserver>,
     ) -> Self {
         let process_handle = ProcessHandle::ExecServer(Arc::clone(&started.process));
         // Older peers do not report this field. In that case, skip local
         // classification rather than attributing a violation to a guessed backend.
         let sandbox_type = started.sandbox_type;
-        let mut managed = Self::new(process_handle, sandbox_type, output_drain_policy);
+        let mut managed = Self::new(
+            process_handle,
+            sandbox_type,
+            output_drain_policy,
+            #[cfg(feature = "claude-code")]
+            observer.clone(),
+        );
         let output_handles = managed.output_handles().clone();
         managed.output_task = Some(Self::spawn_exec_server_output_task(
             started,
@@ -481,6 +548,8 @@ impl UnifiedExecProcess {
             managed.output_tx.clone(),
             managed.state_tx.clone(),
             managed.interaction_lock(),
+            #[cfg(feature = "claude-code")]
+            observer,
         ));
 
         managed
@@ -493,6 +562,7 @@ impl UnifiedExecProcess {
         output_tx: broadcast::Sender<Vec<u8>>,
         state_tx: watch::Sender<ProcessState>,
         interaction_lock: Arc<Mutex<()>>,
+        #[cfg(feature = "claude-code")] observer: Option<crate::claude_code::tasks::TaskObserver>,
     ) -> JoinHandle<()> {
         let OutputHandles {
             output_buffer,
@@ -506,7 +576,11 @@ impl UnifiedExecProcess {
         let mut events = process.subscribe_events();
         let mut state_rx = state_tx.subscribe();
         let close_output = output_closed.drop_guard();
+        #[cfg(feature = "claude-code")]
+        let observed_output = observer.map(ObservedOutputGuard::new);
         tokio::spawn(async move {
+            #[cfg(feature = "claude-code")]
+            let _observed_output = observed_output;
             let drain = async {
                 collection_finished.cancelled().await;
                 let _ = state_rx.wait_for(|state| state.has_exited).await;
@@ -584,7 +658,7 @@ impl UnifiedExecProcess {
                     for chunk in chunks.into_iter().filter(|chunk| chunk.seq > last_seq) {
                         let bytes = chunk.chunk.into_inner();
                         let mut guard = output_buffer.lock().await;
-                        guard.push_chunk(chunk.stream, &bytes);
+                        guard.push_chunk(chunk.stream, &bytes).await;
                         drop(guard);
                         let _ = output_tx.send(bytes);
                         output_notify.notify_waiters();
@@ -622,7 +696,7 @@ impl UnifiedExecProcess {
                         last_seq = chunk.seq;
                         let bytes = chunk.chunk.into_inner();
                         let mut guard = output_buffer.lock().await;
-                        guard.push_chunk(chunk.stream, &bytes);
+                        guard.push_chunk(chunk.stream, &bytes).await;
                         drop(guard);
                         let _ = output_tx.send(bytes);
                         output_notify.notify_waiters();
@@ -671,7 +745,12 @@ impl UnifiedExecProcess {
         mut stderr: tokio::sync::mpsc::Receiver<Vec<u8>>,
         output_handles: OutputHandles,
         output_tx: broadcast::Sender<Vec<u8>>,
+        #[cfg(feature = "claude-code")] observer: Option<crate::claude_code::tasks::TaskObserver>,
     ) -> JoinHandle<()> {
+        #[cfg(feature = "claude-code")]
+        let mut observed_exit = observer
+            .as_ref()
+            .map(|_| output_handles.cancellation_token.clone());
         let OutputHandles {
             output_buffer,
             output_notify,
@@ -679,17 +758,40 @@ impl UnifiedExecProcess {
             ..
         } = output_handles;
         let close_output = output_closed.drop_guard();
+        #[cfg(feature = "claude-code")]
+        let observed_output = observer.map(ObservedOutputGuard::new);
         tokio::spawn(async move {
+            #[cfg(feature = "claude-code")]
+            let _observed_output = observed_output;
             let _close_output = close_output;
             let mut stdout_open = true;
             let mut stderr_open = true;
+            #[cfg(feature = "claude-code")]
+            let mut exit_deadline = None;
             while stdout_open || stderr_open {
+                #[cfg(feature = "claude-code")]
+                let (stream, chunk) = tokio::select! {
+                    chunk = stdout.recv(), if stdout_open => (ExecOutputStream::Stdout, chunk),
+                    chunk = stderr.recv(), if stderr_open => (ExecOutputStream::Stderr, chunk),
+                    _ = async { observed_exit.as_ref().unwrap().cancelled().await }, if observed_exit.is_some() => {
+                        observed_exit = None;
+                        exit_deadline = Some(tokio::time::Instant::now() + super::async_watcher::TRAILING_OUTPUT_GRACE);
+                        continue;
+                    }
+                    _ = async { tokio::time::sleep_until(exit_deadline.unwrap()).await }, if exit_deadline.is_some() => {
+                        stdout.close();
+                        stderr.close();
+                        exit_deadline = None;
+                        continue;
+                    }
+                };
+                #[cfg(not(feature = "claude-code"))]
                 let (stream, chunk) = tokio::select! {
                     chunk = stdout.recv(), if stdout_open => (ExecOutputStream::Stdout, chunk),
                     chunk = stderr.recv(), if stderr_open => (ExecOutputStream::Stderr, chunk),
                 };
                 if let Some(chunk) = chunk {
-                    output_buffer.lock().await.push_chunk(stream, &chunk);
+                    output_buffer.lock().await.push_chunk(stream, &chunk).await;
                     let _ = output_tx.send(chunk);
                     output_notify.notify_waiters();
                 } else if stream == ExecOutputStream::Stdout {

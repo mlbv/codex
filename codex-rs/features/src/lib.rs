@@ -131,6 +131,14 @@ pub enum Feature {
     SleepTool,
     /// Enable Claude-style lifecycle hooks loaded from hooks.json files.
     CodexHooks,
+    /// Read and update Claude Code's shared memory files.
+    ClaudeMemory,
+    /// Exchange messages with local Claude Code sessions.
+    ClaudeMessaging,
+    /// Expose background shell tasks and streaming monitors.
+    ClaudeBackgroundTasks,
+    /// Expose named agents, teammates, and a shared task list.
+    ClaudeDelegation,
     /// Store CLI auth in the encrypted local secrets backend when keyring storage is selected.
     SecretAuthStorage,
     /// Allow managing multiple saved ChatGPT logins.
@@ -1268,6 +1276,34 @@ pub struct FeatureSpec {
 }
 
 pub const FEATURES: &[FeatureSpec] = &[
+    FeatureSpec {
+        id: Feature::ClaudeMemory,
+        audience: Audience::General,
+        key: "claude_memory",
+        stage: Stage::Stable,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ClaudeMessaging,
+        audience: Audience::General,
+        key: "claude_messaging",
+        stage: Stage::Stable,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ClaudeBackgroundTasks,
+        audience: Audience::General,
+        key: "claude_background_tasks",
+        stage: Stage::Stable,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ClaudeDelegation,
+        audience: Audience::General,
+        key: "claude_delegation",
+        stage: Stage::Stable,
+        default_enabled: false,
+    },
     FeatureSpec {
         id: Feature::AnalyticsPlanHistory,
         audience: Audience::General,

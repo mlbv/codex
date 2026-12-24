@@ -340,6 +340,7 @@ impl ResolvedUserInput {
                         ("user.image", ContentItemMetadata::user())
                     }
                     ContentItem::InputAudio { .. } => ("user.audio", ContentItemMetadata::user()),
+                    ContentItem::InputFile { .. } => ("user.file", ContentItemMetadata::user()),
                     ContentItem::InputText { .. } | ContentItem::OutputText { .. } => match item {
                         Self::LocalImage { .. } if parts.len() > 1 => {
                             ("images.wrapper", ContentItemMetadata::harness())

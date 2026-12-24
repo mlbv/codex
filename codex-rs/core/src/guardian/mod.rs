@@ -27,7 +27,11 @@ mod review_session;
 mod reviewer_config;
 pub use inference::GuardianInferenceContext;
 pub(crate) use inference::GuardianReviewerInference;
+#[cfg(feature = "messages-api")]
+pub(crate) use reviewer_config::assigned_managed_reviewer;
 pub use reviewer_config::guardian_policy_model;
+#[cfg(feature = "messages-api")]
+pub(crate) use reviewer_config::guardian_policy_template;
 pub(crate) use reviewer_config::resolve_review_model;
 mod routing;
 pub(crate) use routing::ParentResponse;

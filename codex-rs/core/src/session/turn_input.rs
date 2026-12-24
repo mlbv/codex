@@ -81,12 +81,13 @@ enum TurnStartKind {
     User,
     Automatic,
     Recovery,
+    Background,
 }
 
 impl TurnStartKind {
     fn permits_mode(self, mode: ModeKind) -> bool {
         match self {
-            Self::User | Self::Recovery => true,
+            Self::User | Self::Recovery | Self::Background => true,
             Self::Automatic => mode != ModeKind::Plan,
         }
     }
@@ -198,7 +199,7 @@ impl PreparedTurnInputSettings {
             daybreak_admission,
         };
         let turn_context = match kind {
-            TurnStartKind::User | TurnStartKind::Recovery => Some(
+            TurnStartKind::User | TurnStartKind::Recovery | TurnStartKind::Background => Some(
                 session
                     .new_turn_with_sub_id(submission_id.clone(), updates, options)
                     .await?,
@@ -411,6 +412,17 @@ pub(super) async fn admit(
                 request,
                 expected_turn_id,
                 submission_id,
+                realtime_admission,
+            )
+            .await
+        }
+        TurnInputMode::WakeIfIdle => {
+            start_if_idle(
+                session,
+                request,
+                submission_id,
+                TurnStartKind::Background,
+                /*expected_previous_turn_id*/ None,
                 realtime_admission,
             )
             .await
@@ -726,6 +738,11 @@ async fn start_if_idle(
                 reason: NotSubmittedReason::NotIdle,
             });
         }
+        if kind == TurnStartKind::Background && session.is_interrupted() {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            });
+        }
         // Idle observers can retry a failed turn. Check before reserving so a permanent
         // stop cannot create a loop of new turns that never reach the provider.
         if kind != TurnStartKind::User {
@@ -812,7 +829,7 @@ async fn start_if_idle(
                 .await,
             );
         }
-        TurnStartKind::Automatic | TurnStartKind::Recovery => {
+        TurnStartKind::Automatic | TurnStartKind::Recovery | TurnStartKind::Background => {
             // Empty automatic user input resumes sampling without a new message.
             if !matches!(&input, SubmittedTurnInput::UserInput { .. }) {
                 // Automatic turns drain their queued input before sampling. Keep the

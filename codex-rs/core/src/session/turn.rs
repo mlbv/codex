@@ -2053,6 +2053,7 @@ pub(crate) fn build_prompt(
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
         saved_program: turn_context.extension_data.get(),
+        controls: Default::default(),
     }
 }
 
@@ -3274,7 +3275,8 @@ async fn try_run_sampling_request(
     let mut response_completed = false;
     let mut terminal_response = None;
     let mut requested_drain = false;
-    let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
+    // Absent coverage metadata must not add an unproven reasoning supplement.
+    let mut includes_reasoning = true;
     let accept_actor_assessments = turn_context.config.guardian_model_provider.is_none();
     let prompt = Arc::new(prompt);
     let mut resampling = crate::guardian::ResponseResampling::new(&sess, &prompt);
@@ -3985,7 +3987,7 @@ async fn try_run_sampling_request(
                         sampled_text.reset_for_retry();
                     }
                     pending_assessment = None;
-                    includes_reasoning = step_context.settings.model_info.use_responses_lite;
+                    includes_reasoning = true;
                     stream = match stream_request(prompt).or_cancel(&cancellation_token).await {
                         Ok(Ok(stream)) => stream,
                         Ok(Err(error)) => break Err(error),
@@ -4046,6 +4048,13 @@ async fn try_run_sampling_request(
                 if let Some(event) = consumer.consume_diff(turn_context.as_ref(), call_id, &delta) {
                     sess.send_event(&turn_context, event).await;
                 }
+            }
+            ResponseEvent::FunctionCallArgumentsDelta { .. }
+            | ResponseEvent::ReasoningRemoved(_) => {}
+            ResponseEvent::Incomplete { reason, .. } => {
+                break Err(CodexErr::Stream(format!(
+                    "Incomplete response returned, reason: {reason}"
+                )));
             }
             ResponseEvent::ReasoningSummaryDelta {
                 delta,

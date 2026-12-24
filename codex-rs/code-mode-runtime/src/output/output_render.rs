@@ -92,7 +92,8 @@ pub(crate) fn render_output(
             FunctionCallOutputContentItem::InputAudio {
                 audio: AudioReference::Inline { audio_url },
             } => OutputItem::InputAudio { audio_url },
-            FunctionCallOutputContentItem::EncryptedContent { .. }
+            FunctionCallOutputContentItem::InputFile { .. }
+            | FunctionCallOutputContentItem::EncryptedContent { .. }
             | FunctionCallOutputContentItem::InputAudio {
                 audio: AudioReference::File { .. },
             } => unreachable!("output truncation must not introduce new content types"),

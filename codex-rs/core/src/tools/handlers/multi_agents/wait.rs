@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::control::StatusSubscription;
 use crate::agent::status::is_final;
+use crate::session::session::Session;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v1;
 use codex_protocol::error::CodexErr;
@@ -62,7 +63,22 @@ impl Handler {
         let turn = step_context.turn.clone();
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
-        let receiver_thread_ids = parse_agent_id_targets(args.targets)?;
+        let receiver_thread_ids = if cfg!(feature = "claude-code")
+            && session.enabled(codex_features::Feature::ClaudeDelegation)
+        {
+            if args.targets.is_empty() {
+                return Err(FunctionCallError::RespondToModel(
+                    "agent ids must be non-empty".to_string(),
+                ));
+            }
+            let mut ids = Vec::with_capacity(args.targets.len());
+            for target in args.targets {
+                ids.push(resolve_agent_id_target(&session, &turn, &target).await?);
+            }
+            ids
+        } else {
+            parse_agent_id_targets(args.targets)?
+        };
         let local_agent_control = session
             .services
             .local_agent_runtime
@@ -144,10 +160,20 @@ impl Handler {
             match subscription {
                 Ok((initial, updates)) => {
                     let status = initial.status().cloned().unwrap_or(AgentStatus::NotFound);
-                    if is_final(&status) {
-                        initial_final_statuses.push((*id, status));
+                    if cfg!(feature = "claude-code")
+                        && session.enabled(codex_features::Feature::ClaudeDelegation)
+                        && matches!(status, AgentStatus::Completed(_))
+                    {
+                        let updates: StatusSubscription = Box::pin(
+                            futures::stream::once(async move { Ok(initial) }).chain(updates),
+                        );
+                        status_rxs.push((*id, updates));
+                    } else {
+                        if is_final(&status) {
+                            initial_final_statuses.push((*id, status));
+                        }
+                        status_rxs.push((*id, updates));
                     }
-                    status_rxs.push((*id, updates));
                 }
                 Err(err) if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
                     initial_final_statuses.push((*id, AgentStatus::NotFound));
@@ -180,7 +206,7 @@ impl Handler {
         } else {
             let mut futures = FuturesUnordered::new();
             for (id, rx) in status_rxs.into_iter() {
-                futures.push(wait_for_final_status(id, rx));
+                futures.push(wait_for_final_status(&session, id, rx));
             }
             let mut results = Vec::new();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
@@ -309,12 +335,16 @@ pub(crate) struct WaitAgentResult {
 }
 
 async fn wait_for_final_status(
+    _session: &Session,
     thread_id: ThreadId,
     mut updates: StatusSubscription,
 ) -> Result<Option<(ThreadId, AgentStatus)>, FunctionCallError> {
     while let Some(snapshot) = updates.next().await {
         let snapshot = snapshot.map_err(|err| collab_agent_error(thread_id, err))?;
         let status = snapshot.status().cloned().unwrap_or(AgentStatus::NotFound);
+        #[cfg(feature = "claude-code")]
+        let status =
+            crate::claude_code::delegation::settled_status(_session, thread_id, status).await?;
         if is_final(&status) {
             return Ok(Some((thread_id, status)));
         }

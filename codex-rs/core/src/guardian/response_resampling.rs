@@ -78,11 +78,13 @@ impl ResponseResampling {
             ResponseEvent::OutputItemAdded(_)
             | ResponseEvent::OutputTextDelta(_)
             | ResponseEvent::ToolCallInputDelta { .. }
+            | ResponseEvent::FunctionCallArgumentsDelta { .. }
             | ResponseEvent::ReasoningSummaryDelta { .. }
             | ResponseEvent::ReasoningSummaryDone { .. }
             | ResponseEvent::ReasoningContentDelta { .. }
             | ResponseEvent::ReasoningSummaryPartAdded { .. } => return None,
-            ResponseEvent::Created { .. }
+            ResponseEvent::Incomplete { .. }
+            | ResponseEvent::Created { .. }
             | ResponseEvent::Completed { .. }
             | ResponseEvent::SafetyBuffering(_)
             | ResponseEvent::ServerModel(_)
@@ -90,6 +92,7 @@ impl ResponseResampling {
             | ResponseEvent::TurnModerationMetadata(_)
             | ResponseEvent::GuardianAssessment(_)
             | ResponseEvent::ServerReasoningIncluded(_)
+            | ResponseEvent::ReasoningRemoved(_)
             | ResponseEvent::RateLimits(_)
             | ResponseEvent::ModelsEtag(_) => {}
         }

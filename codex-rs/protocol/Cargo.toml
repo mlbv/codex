@@ -4,6 +4,9 @@ license.workspace = true
 name = "codex-protocol"
 version.workspace = true
 
+[features]
+messages-api = []
+
 [lib]
 name = "codex_protocol"
 path = "src/lib.rs"

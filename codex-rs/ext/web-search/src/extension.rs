@@ -38,6 +38,7 @@ use serde_json::json;
 
 use crate::description::web_run_description;
 use crate::schema::LITERATURE_SEARCH_QUERY;
+use crate::search::StandaloneSearch;
 use crate::tool::WebSearchTool;
 
 #[derive(Clone)]
@@ -46,11 +47,11 @@ struct WebSearchExtension {
 }
 
 #[derive(Clone)]
-struct WebSearchExtensionConfig {
-    provider_supports_search: bool,
-    http_client_factory: HttpClientFactory,
-    provider: ModelProviderInfo,
-    settings: SearchSettings,
+pub(crate) struct WebSearchExtensionConfig {
+    pub(crate) provider_supports_search: bool,
+    pub(crate) http_client_factory: HttpClientFactory,
+    pub(crate) provider: ModelProviderInfo,
+    pub(crate) settings: SearchSettings,
 }
 
 impl From<&Config> for WebSearchExtensionConfig {
@@ -96,7 +97,7 @@ fn search_settings(config: &Config) -> SearchSettings {
     }
 }
 
-fn external_web_access_for_mode(web_search_mode: WebSearchMode) -> ExternalWebAccess {
+pub(crate) fn external_web_access_for_mode(web_search_mode: WebSearchMode) -> ExternalWebAccess {
     match web_search_mode {
         WebSearchMode::Disabled | WebSearchMode::Cached => ExternalWebAccess::Boolean(false),
         WebSearchMode::Indexed => ExternalWebAccess::Mode(ExternalWebAccessMode::Indexed),
@@ -165,13 +166,12 @@ impl ToolContributor for WebSearchExtension {
         });
         vec![Arc::new(WebSearchTool {
             session_id: session_store.level_id().to_string(),
-            http_client_factory: config.http_client_factory.clone(),
-            provider: auth.model_provider(config.provider.clone()),
-            workspace_routing,
-            settings: SearchSettings {
-                external_web_access: Some(external_web_access_for_mode(*mode)),
-                ..config.settings.clone()
-            },
+            search: StandaloneSearch::new(
+                &config,
+                auth.model_provider(config.provider.clone()),
+                workspace_routing,
+                *mode,
+            ),
             description: web_run_description(model_slug, supports_literature_search),
             supports_literature_search,
             originator: thread_store
@@ -308,8 +308,8 @@ mod tests {
     use super::external_web_access_for_mode;
     use super::install;
     use super::search_mcp_context;
-    use crate::tool::RUN_TOOL_NAME;
-    use crate::tool::WEB_NAMESPACE;
+    use crate::search::RUN_TOOL_NAME;
+    use crate::search::WEB_NAMESPACE;
     use codex_api::ExternalWebAccess;
     use codex_api::ExternalWebAccessMode;
     use codex_api::SearchMcpSettings;

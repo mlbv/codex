@@ -1,5 +1,6 @@
 use crate::agent::helper_daybreak::turn::SavedProgramResolution;
 pub use codex_api::ResponseEvent;
+pub use codex_api::ToolChoice;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
@@ -50,6 +51,22 @@ pub struct Prompt {
     /// Bind each request, including retries and compaction, to the saved choice's owner.
     #[serde(skip)]
     pub(crate) saved_program: Option<Arc<SavedProgramResolution>>,
+
+    #[serde(skip_serializing_if = "ResponseControls::is_default")]
+    pub(crate) controls: ResponseControls,
+}
+
+/// Request controls Codex turns leave at their defaults: `auto` tool choice, no output cap.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct ResponseControls {
+    pub tool_choice: ToolChoice,
+    pub max_output_tokens: Option<u64>,
+}
+
+impl ResponseControls {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for Prompt {
@@ -64,11 +81,35 @@ impl Default for Prompt {
             prompt_cache_ttl: None,
             cyber_access_program: None,
             saved_program: None,
+            controls: ResponseControls::default(),
         }
     }
 }
 
 impl Prompt {
+    /// A turn prompt as a Codex turn builds it, for harnesses outside a Codex session.
+    pub fn new(
+        input: Vec<ResponseItem>,
+        tools: Vec<ToolSpec>,
+        base_instructions: BaseInstructions,
+        output_schema: Option<Value>,
+        parallel_tool_calls: bool,
+    ) -> Self {
+        Self {
+            input,
+            tools: tools.into(),
+            parallel_tool_calls,
+            base_instructions,
+            output_schema,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_controls(mut self, controls: ResponseControls) -> Self {
+        self.controls = controls;
+        self
+    }
+
     pub(crate) fn get_formatted_input_for_request(
         &self,
         model_info: &ModelInfo,
@@ -184,8 +225,11 @@ pub(crate) fn sampling_output(event: &ResponseEvent) -> SamplingOutput {
         ResponseEvent::Created { .. }
         | ResponseEvent::TurnModerationMetadata(_)
         | ResponseEvent::GuardianAssessment(_)
+        | ResponseEvent::ReasoningRemoved(_)
         | ResponseEvent::ReasoningSummaryPartAdded { .. } => false,
-        ResponseEvent::Completed { .. } | ResponseEvent::OutputItemDone(_) => true,
+        ResponseEvent::Completed { .. }
+        | ResponseEvent::Incomplete { .. }
+        | ResponseEvent::OutputItemDone(_) => true,
         ResponseEvent::OutputItemAdded(item) => match item {
             ResponseItem::FunctionCall { arguments, .. } => !arguments.is_empty(),
             ResponseItem::CustomToolCall { input, .. } => !input.is_empty(),
@@ -193,6 +237,7 @@ pub(crate) fn sampling_output(event: &ResponseEvent) -> SamplingOutput {
         },
         ResponseEvent::OutputTextDelta(delta)
         | ResponseEvent::ToolCallInputDelta { delta, .. }
+        | ResponseEvent::FunctionCallArgumentsDelta { delta, .. }
         | ResponseEvent::ReasoningSummaryDelta { delta, .. }
         | ResponseEvent::ReasoningContentDelta { delta, .. }
         | ResponseEvent::ReasoningSummaryDone { text: delta, .. } => !delta.is_empty(),

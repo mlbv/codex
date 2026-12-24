@@ -7,6 +7,8 @@ use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::Op;
 use codex_tools::ToolSpec;
 use codex_user_input::ResolvedUserInput;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 pub(crate) struct Handler;
 
@@ -47,7 +49,24 @@ impl Handler {
         let turn = step_context.turn.clone();
         let arguments = function_arguments(payload)?;
         let args: SendInputArgs = parse_arguments(&arguments)?;
-        let receiver_thread_id = parse_agent_id_target(&args.target)?;
+        let broadcast = cfg!(feature = "claude-code")
+            && session.enabled(codex_features::Feature::ClaudeDelegation)
+            && args.target == "*";
+        #[cfg(feature = "claude-code")]
+        let receiver_thread_ids = if broadcast {
+            crate::claude_code::delegation::native_message_targets(
+                &session,
+                &turn.session_source,
+                &args.target,
+            )
+            .await
+            .unwrap()
+        } else {
+            vec![resolve_agent_id_target(&session, &turn, &args.target).await?]
+        };
+        #[cfg(not(feature = "claude-code"))]
+        let receiver_thread_ids =
+            vec![resolve_agent_id_target(&session, &turn, &args.target).await?];
         let input_items = parse_collab_input(args.message, args.items)?;
         let prompt = render_input_preview(&input_items);
         let mut resolved_items = Vec::with_capacity(input_items.len());
@@ -63,31 +82,42 @@ impl Handler {
             .services
             .local_agent_runtime
             .control(session.session_id());
-        let receiver_agent = local_agent_control.get_agent_metadata(receiver_thread_id);
-        let residency_pin = if receiver_agent.is_some() {
-            local_agent_control
-                .ensure_agent_in_session(receiver_thread_id)
+        let mut receiver_agents = Vec::with_capacity(receiver_thread_ids.len());
+        let mut residency_pins = Vec::with_capacity(receiver_thread_ids.len());
+        let mut threads = Vec::with_capacity(receiver_thread_ids.len());
+        for id in &receiver_thread_ids {
+            let receiver_agent = local_agent_control.get_agent_metadata(*id);
+            if receiver_agent.is_some() {
+                local_agent_control
+                    .ensure_agent_in_session(*id)
+                    .await
+                    .map_err(|err| collab_agent_error(*id, err))?;
+                let resume_config = build_agent_resume_config(turn.as_ref())
+                    .map_err(FunctionCallError::RespondToModel)?;
+                residency_pins.push(
+                    local_agent_control
+                        .ensure_v2_agent_loaded(resume_config, *id, /*parent*/ None)
+                        .await
+                        .map_err(|err| collab_agent_error(*id, err))?,
+                );
+            }
+            let receiver_agent = receiver_agent.unwrap_or_default();
+            receiver_agents.push(CollabAgentRef {
+                thread_id: *id,
+                agent_nickname: receiver_agent.agent_nickname,
+                agent_role: receiver_agent.agent_role,
+            });
+            let thread = local_agent_control
+                .owned_live_thread(*id)
                 .await
-                .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-            let resume_config = build_agent_resume_config(turn.as_ref())
-                .map_err(FunctionCallError::RespondToModel)?;
-            local_agent_control
-                .ensure_v2_agent_loaded(resume_config, receiver_thread_id, /*parent*/ None)
-                .await
-                .map_err(|err| collab_agent_error(receiver_thread_id, err))?
-        } else {
-            None
-        };
-        let receiver_agent = receiver_agent.unwrap_or_default();
-        let thread = local_agent_control
-            .owned_live_thread(receiver_thread_id)
-            .await
-            .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-        if args.interrupt {
-            local_agent_control
-                .interrupt_thread(&thread, Op::Interrupt)
-                .await
-                .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
+                .map_err(|err| collab_agent_error(*id, err))?;
+            if args.interrupt {
+                local_agent_control
+                    .interrupt_thread(&thread, Op::Interrupt)
+                    .await
+                    .map_err(|err| collab_agent_error(*id, err))?;
+            }
+            threads.push(thread);
         }
         session
             .emit_turn_item_started(
@@ -97,7 +127,7 @@ impl Handler {
                     tool: CollabAgentTool::SendInput,
                     status: CollabAgentToolCallStatus::InProgress,
                     sender_thread_id: session.thread_id,
-                    receiver_thread_ids: vec![receiver_thread_id],
+                    receiver_thread_ids: receiver_thread_ids.clone(),
                     receiver_agents: Vec::new(),
                     prompt: Some(prompt.clone()),
                     model: None,
@@ -106,27 +136,59 @@ impl Handler {
                 }),
             )
             .await;
-        let result = local_agent_control
-            .send_input_to_thread(
-                &thread,
-                resolved_items,
-                crate::TurnStartOptions {
-                    parent_turn_id: Some(turn.sub_id.clone()),
-                    root_turn_id: turn.turn_metadata_state.root_turn_id(),
-                    turn_trigger: turn.turn_metadata_state.current_turn_trigger(),
-                    cyber_access_program: explicit_program_for_agent(&turn),
-                    ..Default::default()
-                },
+        let mut died = None;
+        let result = async {
+            let mut submissions = BTreeMap::new();
+            for (id, thread) in receiver_thread_ids.iter().zip(&threads) {
+                #[cfg(feature = "claude-code")]
+                crate::claude_code::delegation::native_followup(&session, *id).await?;
+                let submission_id = local_agent_control
+                    .send_input_to_thread(
+                        thread,
+                        resolved_items.clone(),
+                        crate::TurnStartOptions {
+                            parent_turn_id: Some(turn.sub_id.clone()),
+                            root_turn_id: turn.turn_metadata_state.root_turn_id(),
+                            turn_trigger: turn.turn_metadata_state.current_turn_trigger(),
+                            cyber_access_program: explicit_program_for_agent(&turn),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|err| {
+                        if matches!(err.details(), CodexErrorDetails::InternalAgentDied) {
+                            died = Some(*id);
+                        }
+                        collab_agent_error(*id, err)
+                    })?;
+                submissions.insert(id.to_string(), submission_id);
+            }
+            Ok::<_, FunctionCallError>(submissions)
+        }
+        .await;
+        drop(residency_pins);
+        let mut agents_states = HashMap::new();
+        for (id, thread) in receiver_thread_ids.iter().zip(&threads) {
+            let status = if died == Some(*id) {
+                AgentStatus::NotFound
+            } else {
+                thread.agent_status().await
+            };
+            agents_states.insert(*id, status);
+        }
+        let status = if !broadcast {
+            collab_tool_call_status(
+                agents_states.values().next().unwrap(),
+                receiver_thread_ids.first().copied(),
             )
-            .await;
-        drop(residency_pin);
-        let status = if result
-            .as_ref()
-            .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))
+        } else if result.is_err()
+            || agents_states
+                .values()
+                .any(|status| matches!(status, AgentStatus::Errored(_) | AgentStatus::NotFound))
         {
-            AgentStatus::NotFound
+            CollabAgentToolCallStatus::Failed
         } else {
-            thread.agent_status().await
+            CollabAgentToolCallStatus::Completed
         };
         session
             .emit_turn_item_completed(
@@ -134,27 +196,29 @@ impl Handler {
                 TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
                     id: call_id.into(),
                     tool: CollabAgentTool::SendInput,
-                    status: collab_tool_call_status(&status, Some(receiver_thread_id)),
+                    status,
                     sender_thread_id: session.thread_id,
-                    receiver_thread_ids: vec![receiver_thread_id],
-                    receiver_agents: vec![CollabAgentRef {
-                        thread_id: receiver_thread_id,
-                        agent_nickname: receiver_agent.agent_nickname,
-                        agent_role: receiver_agent.agent_role,
-                    }],
+                    receiver_thread_ids,
+                    receiver_agents,
                     prompt: Some(prompt),
                     model: None,
                     reasoning_effort: None,
-                    agents_states: [(receiver_thread_id, status)].into_iter().collect(),
+                    agents_states,
                 }),
             )
             .await;
-        let submission_id = result.map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-
-        Ok(agent_tool_output(
-            "send_input",
-            SendInputResult { submission_id },
-        ))
+        let submissions = result?;
+        #[cfg(feature = "claude-code")]
+        if broadcast {
+            return Ok(agent_tool_output(
+                "send_input",
+                SendInputResult::Broadcast { submissions },
+            ));
+        }
+        let output = SendInputResult::Single {
+            submission_id: submissions.into_values().next().unwrap(),
+        };
+        Ok(agent_tool_output("send_input", output))
     }
 }
 
@@ -174,6 +238,13 @@ struct SendInputArgs {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct SendInputResult {
-    submission_id: String,
+#[serde(untagged)]
+pub(crate) enum SendInputResult {
+    Single {
+        submission_id: String,
+    },
+    #[cfg(feature = "claude-code")]
+    Broadcast {
+        submissions: BTreeMap<String, String>,
+    },
 }
